@@ -68,6 +68,36 @@ function music_api_song(array $song): array
     ];
 }
 
+function music_api_fetch_songs_by_ids(PDO $pdo, array $ids): array
+{
+    $ids = array_values(array_filter(array_map('strval', $ids), static fn(string $id): bool => $id !== ''));
+    if (!$ids) {
+        return [];
+    }
+    $placeholders = implode(',', array_fill(0, count($ids), '?'));
+    $stmt = $pdo->prepare('
+        SELECT s.*, GROUP_CONCAT(DISTINCT sa.name ORDER BY sa.name SEPARATOR ", ") AS artist_names,
+               GROUP_CONCAT(DISTINCT sa.id ORDER BY sa.name SEPARATOR ",") AS artist_ids
+        FROM song s
+        LEFT JOIN song_artist_map sam ON sam.song_id = s.id
+        LEFT JOIN song_artist sa ON sa.id = sam.artist_id
+        WHERE s.id IN (' . $placeholders . ')
+        GROUP BY s.id
+    ');
+    $stmt->execute($ids);
+    $songsById = [];
+    foreach ($stmt->fetchAll() as $song) {
+        $songsById[(string) ($song['id'] ?? '')] = $song;
+    }
+    $songs = [];
+    foreach ($ids as $id) {
+        if (isset($songsById[$id])) {
+            $songs[] = $songsById[$id];
+        }
+    }
+    return $songs;
+}
+
 function music_api_artist(array $artist, int $songCount = 0): array
 {
     $id = (int) ($artist['id'] ?? 0);
@@ -181,6 +211,81 @@ try {
     if ($action === 'languages') {
         $languages = music_language_options($pdo);
         music_api_json(['ok' => true, 'languages' => array_map('music_api_language', $languages)]);
+    }
+
+    if ($action === 'app_labels') {
+        $appKey = 'heartbeat_music';
+        $labelLang = $lang !== '' ? $lang : 'en';
+        $stmt = $pdo->prepare('
+            SELECT k.label_key, k.default_value,
+                   selected_label.value AS selected_value,
+                   english_label.value AS english_value,
+                   GREATEST(
+                       k.updated_at,
+                       COALESCE(selected_label.updated_at, k.updated_at),
+                       COALESCE(english_label.updated_at, k.updated_at)
+                   ) AS revision_time
+            FROM music_app_lang_key k
+            LEFT JOIN music_app_lang_label selected_label
+                ON selected_label.key_id = k.id AND selected_label.lang_key = ?
+            LEFT JOIN music_app_lang_label english_label
+                ON english_label.key_id = k.id AND english_label.lang_key = "en"
+            WHERE k.app_key = ? AND k.active = 1
+            ORDER BY k.label_key ASC
+        ');
+        $stmt->execute([$labelLang, $appKey]);
+        $labels = [];
+        $labelsByDefault = [];
+        $missing = [];
+        $revisionParts = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $labelKey = (string) ($row['label_key'] ?? '');
+            $defaultValue = (string) ($row['default_value'] ?? '');
+            $selectedValue = trim((string) ($row['selected_value'] ?? ''));
+            $englishValue = trim((string) ($row['english_value'] ?? ''));
+            $resolvedValue = $selectedValue !== ''
+                ? $selectedValue
+                : ($englishValue !== '' ? $englishValue : $defaultValue);
+            if ($labelKey === '') {
+                continue;
+            }
+            $labels[$labelKey] = $resolvedValue;
+            if ($defaultValue !== '') {
+                $labelsByDefault[$defaultValue] = $resolvedValue;
+            }
+            if ($selectedValue === '') {
+                $missing[] = $labelKey;
+            }
+            $revisionParts[] = $labelKey . ':' . (string) ($row['revision_time'] ?? '') . ':' . $resolvedValue;
+        }
+        music_api_json([
+            'ok' => true,
+            'app' => $appKey,
+            'lang' => $labelLang,
+            'revision' => substr(sha1(implode("\n", $revisionParts)), 0, 16),
+            'labels' => $labels,
+            'labels_by_default' => $labelsByDefault,
+            'missing' => $missing,
+        ]);
+    }
+
+    if ($action === 'home' && !empty($_GET['compact'])) {
+        $where = '';
+        $params = [];
+        if ($lang !== '') {
+            $where = 'WHERE s.lang = ?';
+            $params[] = $lang;
+        }
+        $stmt = $pdo->prepare('
+            SELECT s.id
+            FROM song s
+            ' . $where . '
+            ORDER BY s.created_at DESC, s.id ASC
+            LIMIT ' . $limit . '
+        ');
+        $stmt->execute($params);
+        $songs = music_api_fetch_songs_by_ids($pdo, $stmt->fetchAll(PDO::FETCH_COLUMN));
+        music_api_json(['ok' => true, 'songs' => array_map('music_api_song', $songs)]);
     }
 
     if ($action === 'genres') {
@@ -410,27 +515,87 @@ try {
         header('Cache-Control: no-store, max-age=0');
         $where = 'WHERE TRIM(COALESCE(s.mp3, "")) <> ""';
         $params = [];
+        $boundsWhere = '';
+        $boundsParams = [];
         if ($lang !== '') {
-            $where .= ' AND TRIM(COALESCE(s.lang, "")) = ?';
+            $where .= ' AND s.lang = ?';
             $params[] = $lang;
+            $boundsWhere = 'WHERE s.lang = ?';
+            $boundsParams[] = $lang;
         }
+        $boundsStmt = $pdo->prepare('
+            SELECT UNIX_TIMESTAMP(MIN(s.created_at)) AS min_time,
+                   UNIX_TIMESTAMP(MAX(s.created_at)) AS max_time
+            FROM song s ' . $boundsWhere . '
+        ');
+        $boundsStmt->execute($boundsParams);
+        $bounds = $boundsStmt->fetch() ?: [];
+        $minTime = (int) ($bounds['min_time'] ?? 0);
+        $maxTime = (int) ($bounds['max_time'] ?? 0);
+        $randomTime = $minTime > 0 && $maxTime >= $minTime ? random_int($minTime, $maxTime) : time();
+
         $stmt = $pdo->prepare('
-            SELECT s.*, GROUP_CONCAT(DISTINCT sa.name ORDER BY sa.name SEPARATOR ", ") AS artist_names,
-                   GROUP_CONCAT(DISTINCT sa.id ORDER BY sa.name SEPARATOR ",") AS artist_ids
-            FROM song s
-            LEFT JOIN song_artist_map sam ON sam.song_id = s.id
-            LEFT JOIN song_artist sa ON sa.id = sam.artist_id
-            ' . $where . '
-            GROUP BY s.id
-            ORDER BY RAND()
+            SELECT s.id FROM song s
+            ' . $where . ' AND s.created_at >= FROM_UNIXTIME(?)
+            ORDER BY s.created_at ASC, s.id ASC
             LIMIT ' . $limit . '
         ');
-        $stmt->execute($params);
-        music_api_json(['ok' => true, 'songs' => array_map('music_api_song', $stmt->fetchAll())]);
+        $stmt->execute(array_merge($params, [$randomTime]));
+        $ids = $stmt->fetchAll(PDO::FETCH_COLUMN);
+        $remaining = $limit - count($ids);
+        if ($remaining > 0) {
+            $stmt = $pdo->prepare('
+                SELECT s.id FROM song s
+                ' . $where . ' AND s.created_at < FROM_UNIXTIME(?)
+                ORDER BY s.created_at DESC, s.id DESC
+                LIMIT ' . $remaining . '
+            ');
+            $stmt->execute(array_merge($params, [$randomTime]));
+            $ids = array_merge($ids, $stmt->fetchAll(PDO::FETCH_COLUMN));
+        }
+        $songs = music_api_fetch_songs_by_ids($pdo, $ids);
+        shuffle($songs);
+        music_api_json(['ok' => true, 'songs' => array_map('music_api_song', $songs)]);
     }
 
     if ($action === 'rank') {
         $month = trim((string) ($_GET['month'] ?? date('Y-m')));
+        if (!preg_match('/^[0-9]{4}-[0-9]{2}$/', $month)) {
+            $month = date('Y-m');
+        }
+        if (!empty($_GET['compact'])) {
+            $startDate = $month . '-01';
+            $endDate = date('Y-m-d', strtotime($startDate . ' +1 month'));
+            $sql = '
+                SELECT sv.song_id, SUM(sv.hits) AS view_count, MAX(sv.last_seen_at) AS last_viewed_at
+                FROM song_view sv
+                INNER JOIN song s ON s.id = sv.song_id
+                WHERE sv.view_date >= ? AND sv.view_date < ?
+            ';
+            $params = [$startDate, $endDate];
+            if ($lang !== '') {
+                $sql .= ' AND s.lang = ?';
+                $params[] = $lang;
+            }
+            $sql .= '
+                GROUP BY sv.song_id
+                ORDER BY view_count DESC, last_viewed_at DESC, sv.song_id ASC
+                LIMIT ' . $limit . '
+            ';
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute($params);
+            $ranked = $stmt->fetchAll();
+            $songs = music_api_fetch_songs_by_ids($pdo, array_column($ranked, 'song_id'));
+            $metrics = [];
+            foreach ($ranked as $row) {
+                $metrics[(string) $row['song_id']] = $row;
+            }
+            foreach ($songs as &$song) {
+                $song['view_count'] = (int) ($metrics[(string) $song['id']]['view_count'] ?? 0);
+            }
+            unset($song);
+            music_api_json(['ok' => true, 'songs' => array_map('music_api_song', $songs)]);
+        }
         $songs = music_fetch_monthly_rank_songs($pdo, $month, $limit, 0, $lang);
         music_api_json(['ok' => true, 'songs' => array_map('music_api_song', $songs)]);
     }
